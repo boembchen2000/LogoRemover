@@ -247,7 +247,7 @@ class ProPainterBackend:
     def __init__(
         self,
         weights_dir: Optional[Path] = None,
-        fp16: bool = True,
+        fp16: bool = False,
         subvideo_length: int = 50,
         neighbor_length: int = 10,
         ref_stride: int = 10,
@@ -427,6 +427,12 @@ class ProPainterBackend:
             if on_step:
                 on_step(0.25)
 
+            max_flow = float(max(w, h))
+            gt_flows_bi = (
+                torch.nan_to_num(gt_flows_bi[0], nan=0.0, posinf=0.0, neginf=0.0).clamp(-max_flow, max_flow),
+                torch.nan_to_num(gt_flows_bi[1], nan=0.0, posinf=0.0, neginf=0.0).clamp(-max_flow, max_flow),
+            )
+
             if self._use_half:
                 frames = frames.half()
                 flow_masks = flow_masks.half()
@@ -466,6 +472,10 @@ class ProPainterBackend:
             if on_step:
                 on_step(0.45)
 
+            pred_flows_bi = (
+                torch.nan_to_num(pred_flows_bi[0], nan=0.0, posinf=0.0, neginf=0.0).clamp(-max_flow, max_flow),
+                torch.nan_to_num(pred_flows_bi[1], nan=0.0, posinf=0.0, neginf=0.0).clamp(-max_flow, max_flow),
+            )
             masked_frames = frames * (1 - masks_dilated)
             sub_img_prop = min(100, self.subvideo_length)
             if video_length > sub_img_prop:
