@@ -1,7 +1,6 @@
 """Hauptfenster (deutsch, Dark Mode)."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Optional
 
@@ -15,12 +14,12 @@ from PySide6.QtWidgets import (
 )
 
 from src.core import video_io
-from src.core.ai_inpainter import CropInpainter, get_backend
+from src.core.ai_inpainter import CropInpainter, get_backend, propainter_available, run_ai_inpaint
 from src.core.detector import detect_logos
-from src.core.ffmpeg_delogo import DelogoBox, Progress, run_delogo
+from src.core.ffmpeg_delogo import DelogoBox, run_delogo
 
 MODE_FAST = "Schnell: FFmpeg Delogo"
-MODE_CLEAN = "Sauber: KI-Inpainting per Crop"
+MODE_CLEAN = "Sauber: KI-Inpainting (ProPainter)"
 
 
 def to_pixmap(frame: np.ndarray) -> QPixmap:
@@ -100,6 +99,7 @@ class FrameCanvas(QLabel):
 class ExportWorker(QThread):
     progress = Signal(float, float, float)  # Anteil, FPS, ETA
     finished_ok = Signal(str)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(self, info: video_io.VideoInfo, rects: list, out: Path, mode: str, nvenc: bool) -> None:
@@ -114,41 +114,40 @@ class ExportWorker(QThread):
         try:
             if self.mode == MODE_FAST:
                 boxes = [DelogoBox(*r) for r in self.rects]
-                rc = run_delogo(self.info.path, self.out, boxes, self.info.width, self.info.height,
-                                self.info.duration, self.nvenc,
-                                on_progress=lambda p: self.progress.emit(p.fraction, p.fps, p.eta_seconds),
-                                should_cancel=lambda: self._cancel)
-                if rc != 0 and not self._cancel:
+                rc = run_delogo(
+                    self.info.path,
+                    self.out,
+                    boxes,
+                    self.info.width,
+                    self.info.height,
+                    self.info.duration,
+                    self.nvenc,
+                    on_progress=lambda p: self.progress.emit(p.fraction, p.fps, p.eta_seconds),
+                    should_cancel=lambda: self._cancel,
+                )
+                if self._cancel:
+                    self.cancelled.emit()
+                    return
+                if rc != 0:
                     raise RuntimeError(f"FFmpeg beendet mit Code {rc}")
             else:
-                self._run_ai()
+                run_ai_inpaint(
+                    self.info.path,
+                    self.out,
+                    self.rects,
+                    info=self.info,
+                    use_nvenc=self.nvenc,
+                    backend_name="auto",
+                    chunk_size=50,
+                    on_progress=lambda frac, fps, eta: self.progress.emit(frac, fps, eta),
+                    should_cancel=lambda: self._cancel,
+                )
+                if self._cancel:
+                    self.cancelled.emit()
+                    return
             self.finished_ok.emit(str(self.out))
         except Exception as ex:  # noqa: BLE001
             self.failed.emit(str(ex))
-
-    def _run_ai(self) -> None:
-        info = self.info
-        inp = CropInpainter(self.rects, (info.height, info.width, 3), get_backend("auto"))
-        reader = video_io.FrameReader(info.path)
-        writer = video_io.open_ffmpeg_writer(self.out, info.width, info.height, info.fps,
-                                             audio_source=info.path if info.has_audio else None,
-                                             use_nvenc=self.nvenc)
-        assert writer.stdin is not None
-        total = max(info.frame_count, 1)
-        t0, batch, done = time.time(), [], 0
-        for frame in reader.iter_frames():
-            if self._cancel:
-                break
-            batch.append(frame)
-            if len(batch) >= 16:
-                for f in inp.process_batch(batch):
-                    writer.stdin.write(f.tobytes())
-                done += len(batch); batch = []
-                fps = done / max(time.time() - t0, 1e-3)
-                self.progress.emit(done / total, fps, (total - done) / max(fps, 1e-3))
-        for f in inp.process_batch(batch) if batch else []:
-            writer.stdin.write(f.tobytes())
-        writer.stdin.close(); writer.wait(); reader.close()
 
 
 class MainWindow(QMainWindow):
@@ -165,39 +164,76 @@ class MainWindow(QMainWindow):
 
         self.canvas = FrameCanvas()
         self.canvas.rect_added.connect(lambda r: self.mask_list.addItem(self._fmt(r)))
-        self.slider = QSlider(Qt.Horizontal); self.slider.setEnabled(False)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setEnabled(False)
         self.slider.valueChanged.connect(self.show_frame)
         self.lbl_pos = QLabel("Frame –")
 
-        btn_open = QPushButton("Video öffnen"); btn_open.clicked.connect(self.open_dialog)
-        btn_detect = QPushButton("Logo automatisch erkennen"); btn_detect.clicked.connect(self.auto_detect)
+        btn_open = QPushButton("Video öffnen")
+        btn_open.clicked.connect(self.open_dialog)
+        btn_detect = QPushButton("Logo automatisch erkennen")
+        btn_detect.clicked.connect(self.auto_detect)
         self.mask_list = QListWidget()
-        btn_del = QPushButton("Maske löschen"); btn_del.clicked.connect(self.delete_mask)
-        btn_clear = QPushButton("Alle Masken entfernen"); btn_clear.clicked.connect(self.clear_masks)
-        self.mode = QComboBox(); self.mode.addItems([MODE_FAST, MODE_CLEAN])
+        btn_del = QPushButton("Maske löschen")
+        btn_del.clicked.connect(self.delete_mask)
+        btn_clear = QPushButton("Alle Masken entfernen")
+        btn_clear.clicked.connect(self.clear_masks)
+        self.mode = QComboBox()
+        self.mode.addItems([MODE_FAST, MODE_CLEAN])
         self.nvenc = QCheckBox("NVENC (H.264, GPU) verwenden")
+        backend_txt = "KI-Backend: ProPainter bereit" if propainter_available() else "KI-Backend: OpenCV-Fallback (Gewichte fehlen)"
+        self.lbl_backend = QLabel(backend_txt)
+        self.lbl_backend.setStyleSheet("color:#9aa0a6;font-size:11px;")
         self.btn_preview = QPushButton("Vorschau testen (aktueller Frame)")
-        self.btn_preview.setCheckable(True); self.btn_preview.toggled.connect(self.toggle_preview)
-        self.out_edit = QLineEdit(); btn_out = QPushButton("…"); btn_out.clicked.connect(self.choose_output)
-        self.btn_export = QPushButton("Export starten"); self.btn_export.clicked.connect(self.start_export)
-        self.progress = QProgressBar(); self.lbl_stats = QLabel("")
+        self.btn_preview.setCheckable(True)
+        self.btn_preview.toggled.connect(self.toggle_preview)
+        self.out_edit = QLineEdit()
+        btn_out = QPushButton("…")
+        btn_out.clicked.connect(self.choose_output)
+        self.btn_export = QPushButton("Export starten")
+        self.btn_export.clicked.connect(self.start_export)
+        self.progress = QProgressBar()
+        self.lbl_stats = QLabel("")
 
         side = QVBoxLayout()
-        side.addWidget(btn_open); side.addWidget(btn_detect)
-        side.addWidget(QLabel("Masken:")); side.addWidget(self.mask_list)
-        row = QHBoxLayout(); row.addWidget(btn_del); row.addWidget(btn_clear); side.addLayout(row)
-        side.addWidget(QLabel("Modus:")); side.addWidget(self.mode); side.addWidget(self.nvenc)
+        side.addWidget(btn_open)
+        side.addWidget(btn_detect)
+        side.addWidget(QLabel("Masken:"))
+        side.addWidget(self.mask_list)
+        row = QHBoxLayout()
+        row.addWidget(btn_del)
+        row.addWidget(btn_clear)
+        side.addLayout(row)
+        side.addWidget(QLabel("Modus:"))
+        side.addWidget(self.mode)
+        side.addWidget(self.lbl_backend)
+        side.addWidget(self.nvenc)
         side.addWidget(self.btn_preview)
         side.addWidget(QLabel("Ausgabedatei:"))
-        orow = QHBoxLayout(); orow.addWidget(self.out_edit); orow.addWidget(btn_out); side.addLayout(orow)
-        side.addWidget(self.btn_export); side.addWidget(self.progress); side.addWidget(self.lbl_stats)
+        orow = QHBoxLayout()
+        orow.addWidget(self.out_edit)
+        orow.addWidget(btn_out)
+        side.addLayout(orow)
+        side.addWidget(self.btn_export)
+        side.addWidget(self.progress)
+        side.addWidget(self.lbl_stats)
         side.addStretch()
 
-        left = QVBoxLayout(); left.addWidget(self.canvas, 1)
-        srow = QHBoxLayout(); srow.addWidget(self.slider, 1); srow.addWidget(self.lbl_pos); left.addLayout(srow)
-        root = QHBoxLayout(); root.addLayout(left, 3)
-        sw = QWidget(); sw.setLayout(side); sw.setFixedWidth(330); root.addWidget(sw)
-        c = QWidget(); c.setLayout(root); self.setCentralWidget(c)
+        left = QVBoxLayout()
+        left.addWidget(self.canvas, 1)
+        srow = QHBoxLayout()
+        srow.addWidget(self.slider, 1)
+        srow.addWidget(self.lbl_pos)
+        left.addLayout(srow)
+        root = QHBoxLayout()
+        root.addLayout(left, 3)
+        sw = QWidget()
+        sw.setLayout(side)
+        sw.setFixedWidth(340)
+        root.addWidget(sw)
+        c = QWidget()
+        c.setLayout(root)
+        self.setCentralWidget(c)
 
     @staticmethod
     def _fmt(r: tuple) -> str:
@@ -230,8 +266,11 @@ class MainWindow(QMainWindow):
             return
         p = Path(path)
         self.out_edit.setText(str(p.with_name(f"{p.stem}_nologo.mp4")))
-        self.slider.setRange(0, max(self.info.frame_count - 1, 0)); self.slider.setEnabled(True)
-        self.clear_masks(); self.slider.setValue(0); self.show_frame(0)
+        self.slider.setRange(0, max(self.info.frame_count - 1, 0))
+        self.slider.setEnabled(True)
+        self.clear_masks()
+        self.slider.setValue(0)
+        self.show_frame(0)
 
     def show_frame(self, idx: int) -> None:
         if not self.reader:
@@ -252,16 +291,21 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Erkennung", "Kein statisches Logo gefunden. Bitte manuell markieren.")
             return
         for b in boxes:
-            self.canvas.rects.append(b.as_tuple()); self.mask_list.addItem(self._fmt(b.as_tuple()))
+            self.canvas.rects.append(b.as_tuple())
+            self.mask_list.addItem(self._fmt(b.as_tuple()))
         self.canvas.update()
 
     def delete_mask(self) -> None:
         row = self.mask_list.currentRow()
         if row >= 0:
-            self.mask_list.takeItem(row); del self.canvas.rects[row]; self.canvas.update()
+            self.mask_list.takeItem(row)
+            del self.canvas.rects[row]
+            self.canvas.update()
 
     def clear_masks(self) -> None:
-        self.mask_list.clear(); self.canvas.rects.clear(); self.canvas.update()
+        self.mask_list.clear()
+        self.canvas.rects.clear()
+        self.canvas.update()
 
     # --- Vorschau --------------------------------------------------------
     def toggle_preview(self, on: bool) -> None:
@@ -285,16 +329,27 @@ class MainWindow(QMainWindow):
 
     def start_export(self) -> None:
         if self.worker and self.worker.isRunning():
-            self.worker.cancel(); self.btn_export.setText("Export starten"); return
+            self.worker.cancel()
+            self.lbl_stats.setText("Abbruch wird angefordert…")
+            return
         if not self.info or not self.canvas.rects:
             QMessageBox.warning(self, "Hinweis", "Bitte zuerst ein Video laden und mindestens eine Maske setzen.")
             return
-        self.worker = ExportWorker(self.info, list(self.canvas.rects), Path(self.out_edit.text()),
-                                   self.mode.currentText(), self.nvenc.isChecked())
+        self.worker = ExportWorker(
+            self.info,
+            list(self.canvas.rects),
+            Path(self.out_edit.text()),
+            self.mode.currentText(),
+            self.nvenc.isChecked(),
+        )
         self.worker.progress.connect(self._on_progress)
         self.worker.finished_ok.connect(lambda p: self._done(f"Fertig: {p}"))
+        self.worker.cancelled.connect(lambda: self._done("Export abgebrochen"))
         self.worker.failed.connect(lambda m: self._done(f"Fehler: {m}"))
-        self.progress.setValue(0); self.btn_export.setText("Export abbrechen"); self.worker.start()
+        self.progress.setValue(0)
+        self.lbl_stats.setText("Export läuft…")
+        self.btn_export.setText("Export abbrechen")
+        self.worker.start()
 
     def _on_progress(self, frac: float, fps: float, eta: float) -> None:
         self.progress.setValue(int(frac * 100))
@@ -302,6 +357,7 @@ class MainWindow(QMainWindow):
         self.lbl_stats.setText(f"{fps:.1f} FPS – Restzeit {m:02d}:{s:02d}")
 
     def _done(self, msg: str) -> None:
-        self.btn_export.setText("Export starten"); self.lbl_stats.setText(msg)
+        self.btn_export.setText("Export starten")
+        self.lbl_stats.setText(msg)
         if msg.startswith("Fertig"):
             self.progress.setValue(100)

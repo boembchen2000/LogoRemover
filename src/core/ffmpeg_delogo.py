@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+from src.core.video_io import find_tool
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -41,7 +43,8 @@ def build_filter(boxes: Sequence[DelogoBox], width: int, height: int) -> str:
 
 def build_command(src: str | Path, dst: str | Path, boxes: Sequence[DelogoBox], width: int, height: int,
                   use_nvenc: bool = False, quality: int = 18) -> list[str]:
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+    ffmpeg_bin = find_tool("ffmpeg") or "ffmpeg"
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
            "-vf", build_filter(boxes, width, height), "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy"]
     if use_nvenc:
         cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(quality)]
